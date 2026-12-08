@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { io } from "socket.io-client";
 // Local test ku idhu. Deploy pannina apram Render URL ku maathanum (Part G)
-const SERVER_URL = "http://localhost:5000";
+const SERVER_URL = "https://chat-app-mrjx.onrender.com";
 const socket = io(SERVER_URL);
 export default function App() {
   const [name, setName] = useState("");
