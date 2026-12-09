@@ -1,3 +1,10 @@
 ﻿node_modules
 dist
 .env
+*.jks
+*.keystore
+keystore.properties
+client/android/app/build
+client/android/app/release
+client/android/.gradle
+local.properties

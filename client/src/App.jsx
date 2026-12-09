@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { io } from "socket.io-client";
-const SERVER_URL = "https://chat-app-mrjx.onrender.com";
+const SERVER_URL = "https://chat-app-wvjx.onrender.com";
 export default function App() {
   const [name, setName] = useState(localStorage.getItem("chat_name") || "");
   const [key, setKey] = useState("");
