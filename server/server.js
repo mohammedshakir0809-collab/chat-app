@@ -3,59 +3,88 @@ const http = require("http");
 const crypto = require("crypto");
 const { Server } = require("socket.io");
 const cors = require("cors");
-
-// ---------- SETTINGS ----------
+// ---------- SETTINGS ---------
 const SECRET = process.env.CHAT_SECRET;
-if (!SECRET) {
-  console.error("CHAT_SECRET set pannala! Environment variable add pannu.");
+if (!SECRET || SECRET.length < 12) {
+  console.error("CHAT_SECRET illa illana romba short (min 12 characters).");
   process.exit(1);
 }
-const MAX_USERS = 2; // rendu peru mattum
-const RATE_LIMIT_COUNT = 5; // 5 message
-const RATE_LIMIT_WINDOW = 5000; // 5 second kulla (milliseconds)
-
-// Un Vercel URL inga podu (last la / podadha).
-// Vercel use pannala na antha oru line ah delete pannu.
+const MAX_USERS = 2;
+const RATE_LIMIT_COUNT = 5;          // 5 messages
+const RATE_LIMIT_WINDOW = 5000;      // 5 seconds (ms)
+const MAX_FAILS = 5;                 // thappu key attempts
+const BLOCK_TIME = 15 * 60 * 1000;   // 15 minutes block
 const ALLOWED_ORIGINS = [
-  "https://localhost", // Android app (Capacitor)
-  "capacitor://localhost", // Capacitor (alternate)
-  "http://localhost:5173", // PC la local test
+  "https://localhost",               // Android app (Capacitor)
+  "capacitor://localhost",
+  "http://localhost:5173",           // PC local test
 ];
-
-// ---------- SERVER ----------
+// ---------- SERVER ---------
 const app = express();
+app.set("trust proxy", 1);
+app.disable("x-powered-by");
 app.use(cors({ origin: ALLOWED_ORIGINS }));
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  next();
+});
 app.get("/", (req, res) => res.send("Chat server is running"));
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: { origin: ALLOWED_ORIGINS },
-  maxHttpBufferSize: 1e4, // periya data vandha block aagum
+  maxHttpBufferSize: 1e4,
 });
-
-// Key compare panna safe way
 function safeEqual(a, b) {
   const ha = crypto.createHash("sha256").update(String(a)).digest();
   const hb = crypto.createHash("sha256").update(String(b)).digest();
   return crypto.timingSafeEqual(ha, hb);
 }
-
-// Gate 1: secret key Gate 2: max users
+// ---------- BRUTE-FORCE PROTECTION ---------
+const fails = new Map(); // ip -> { count, blockedUntil, last }
+function getIP(socket) {
+  const xff = socket.handshake.headers["x-forwarded-for"];
+  if (xff) return String(xff).split(",")[0].trim();
+  return socket.handshake.address;
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, r] of fails) {
+    if (now - r.last > BLOCK_TIME) fails.delete(ip);
+  }
+}, 60 * 1000);
+// Gate 1: block check  Gate 2: key  Gate 3: name  Gate 4: max users
 io.use((socket, next) => {
-  const key = socket.handshake.auth && socket.handshake.auth.key;
-  if (!key || !safeEqual(key, SECRET)) {
+  const ip = getIP(socket);
+  const now = Date.now();
+  const rec = fails.get(ip) || { count: 0, blockedUntil: 0, last: now };
+  if (rec.blockedUntil > now) return next(new Error("blocked"));
+  const auth = socket.handshake.auth || {};
+  if (!auth.key || !safeEqual(auth.key, SECRET)) {
+    rec.count += 1;
+    rec.last = now;
+    if (rec.count >= MAX_FAILS) {
+      rec.blockedUntil = now + BLOCK_TIME;
+      rec.count = 0;
+    }
+    fails.set(ip, rec);
     return next(new Error("unauthorized"));
+  }
+  fails.delete(ip);
+  if (typeof auth.name !== "string" || !auth.name.trim()) {
+    return next(new Error("bad_name"));
   }
   if (io.sockets.sockets.size >= MAX_USERS) {
     return next(new Error("room_full"));
   }
+   socket.data.name = auth.name.trim().slice(0, 30); // name lock
   next();
 });
-
 io.on("connection", (socket) => {
-  console.log("User connected:", socket.id);
+  console.log("User connected");
   let times = [];
   socket.on("send_message", (data) => {
-    // Rate limit
     const now = Date.now();
     times = times.filter((t) => now - t < RATE_LIMIT_WINDOW);
     if (times.length >= RATE_LIMIT_COUNT) {
@@ -63,19 +92,13 @@ io.on("connection", (socket) => {
       return;
     }
     times.push(now);
-    // Validate (string ah irukanum, length limit)
-    if (!data) return;
-    if (typeof data.name !== "string") return;
-    if (typeof data.msg !== "string") return;
-    const name = data.name.trim().slice(0, 30);
+    if (!data || typeof data.msg !== "string") return;
     const msg = data.msg.trim().slice(0, 500);
-    if (!name || !msg) return;
-    io.emit("receive_message", { name, msg });
+    if (!msg) return;
+    // name server la irundhu thaan varum (client anuppura name ignore)
+    io.emit("receive_message", { name: socket.data.name, msg });
   });
-  socket.on("disconnect", () => {
-    console.log("User disconnected:", socket.id);
-  });
+  socket.on("disconnect", () => console.log("User disconnected"));
 });
-
 const PORT = process.env.PORT || 5000;
 server.listen(PORT, () => console.log("Server running on " + PORT));
