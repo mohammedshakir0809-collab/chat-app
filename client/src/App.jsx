@@ -3,7 +3,7 @@ import { io } from "socket.io-client";
 const SERVER_URL = "https://chat-app-mrjx.onrender.com";
 export default function App() {
   const [name, setName] = useState(localStorage.getItem("chat_name") || "");
-  const [key, setKey] = useState(localStorage.getItem("chat_key") || "");
+  const [key, setKey] = useState("");
   const [joined, setJoined] = useState(false);
   const [status, setStatus] = useState("");
   const [msg, setMsg] = useState("");
@@ -14,17 +14,20 @@ export default function App() {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [chat]);
   useEffect(() => {
+    localStorage.removeItem("chat_key");
+  }, []);
+  useEffect(() => {
     return () => socketRef.current?.disconnect();
   }, []);
   const join = () => {
     if (!name.trim() || !key.trim()) return;
     socketRef.current?.disconnect();
     setStatus("Connect aaguthu... (server sleep la irundha 1 min aagum)");
-    const s = io(SERVER_URL, { auth: { key: key.trim() } });
+    const s = io(SERVER_URL, { auth: { key: key.trim(), name: name.trim() } });
     socketRef.current = s;
     s.on("connect", () => {
       localStorage.setItem("chat_name", name.trim());
-      localStorage.setItem("chat_key", key.trim());
+      setKey("");
       setStatus("");
       setJoined(true);
     });
@@ -32,12 +35,15 @@ export default function App() {
       if (err.message === "unauthorized") {
         s.disconnect();
         setJoined(false);
-        localStorage.removeItem("chat_key");
         setStatus("Key thappu. Thirumba check panni type pannu.");
       } else if (err.message === "room_full") {
         s.disconnect();
         setJoined(false);
         setStatus("Room full. Rendu peru already irukanga.");
+      } else if (err.message === "blocked") {
+        s.disconnect();
+        setJoined(false);
+        setStatus("Romba thappu key. 15 minute wait pannu.");
       } else {
         setStatus("Server connect aagala, thirumba try pannuren...");
       }
@@ -50,7 +56,7 @@ export default function App() {
   };
   const send = () => {
     if (!msg.trim()) return;
-    socketRef.current?.emit("send_message", { name, msg });
+    socketRef.current?.emit("send_message", { msg });
     setMsg("");
   };
   if (!joined) {
