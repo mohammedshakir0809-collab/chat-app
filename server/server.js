@@ -3,22 +3,48 @@ const http = require("http");
 const crypto = require("crypto");
 const { Server } = require("socket.io");
 const cors = require("cors");
+const mongoose = require("mongoose");
+
 // ---------- SETTINGS ---------
 const SECRET = process.env.CHAT_SECRET;
 if (!SECRET || SECRET.length < 12) {
   console.error("CHAT_SECRET illa illana romba short (min 12 characters).");
   process.exit(1);
 }
+
 const MAX_USERS = 2;
 const RATE_LIMIT_COUNT = 5;          // 5 messages
 const RATE_LIMIT_WINDOW = 5000;      // 5 seconds (ms)
 const MAX_FAILS = 5;                 // thappu key attempts
 const BLOCK_TIME = 15 * 60 * 1000;   // 15 minutes block
+const ONE_DAY_SEC = 24 * 60 * 60;    // 24 hours auto-delete
 const ALLOWED_ORIGINS = [
   "https://localhost",               // Android app (Capacitor)
   "capacitor://localhost",
   "http://localhost:5173",           // PC local test
 ];
+
+// ---------- MONGODB (24 HOURS AUTO-DELETE) ---------
+const msgSchema = new mongoose.Schema({
+  name: { type: String, required: true, maxlength: 30 },
+  msg: { type: String, required: true, maxlength: 500 },
+  createdAt: { type: Date, default: Date.now, expires: ONE_DAY_SEC },
+});
+const Message = mongoose.model("Message", msgSchema);
+
+let dbReady = false;
+if (process.env.MONGODB_URI) {
+  mongoose
+    .connect(process.env.MONGODB_URI)
+    .then(() => {
+      dbReady = true;
+      console.log("MongoDB connected");
+    })
+    .catch((err) => console.error("MongoDB error:", err.message));
+} else {
+  console.warn("MONGODB_URI set pannala — messages save aagaadhu.");
+}
+
 // ---------- SERVER ---------
 const app = express();
 app.set("trust proxy", 1);
@@ -31,16 +57,19 @@ app.use((req, res, next) => {
   next();
 });
 app.get("/", (req, res) => res.send("Chat server is running"));
+
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: { origin: ALLOWED_ORIGINS },
   maxHttpBufferSize: 1e4,
 });
+
 function safeEqual(a, b) {
   const ha = crypto.createHash("sha256").update(String(a)).digest();
   const hb = crypto.createHash("sha256").update(String(b)).digest();
   return crypto.timingSafeEqual(ha, hb);
 }
+
 // ---------- BRUTE-FORCE PROTECTION ---------
 const fails = new Map(); // ip -> { count, blockedUntil, last }
 function getIP(socket) {
@@ -48,18 +77,21 @@ function getIP(socket) {
   if (xff) return String(xff).split(",")[0].trim();
   return socket.handshake.address;
 }
+
 setInterval(() => {
   const now = Date.now();
   for (const [ip, r] of fails) {
     if (now - r.last > BLOCK_TIME) fails.delete(ip);
   }
 }, 60 * 1000);
+
 // Gate 1: block check  Gate 2: key  Gate 3: name  Gate 4: max users
 io.use((socket, next) => {
   const ip = getIP(socket);
   const now = Date.now();
   const rec = fails.get(ip) || { count: 0, blockedUntil: 0, last: now };
   if (rec.blockedUntil > now) return next(new Error("blocked"));
+
   const auth = socket.handshake.auth || {};
   if (!auth.key || !safeEqual(auth.key, SECRET)) {
     rec.count += 1;
@@ -72,17 +104,41 @@ io.use((socket, next) => {
     return next(new Error("unauthorized"));
   }
   fails.delete(ip);
+
   if (typeof auth.name !== "string" || !auth.name.trim()) {
     return next(new Error("bad_name"));
   }
   if (io.sockets.sockets.size >= MAX_USERS) {
     return next(new Error("room_full"));
   }
-   socket.data.name = auth.name.trim().slice(0, 30); // name lock
+  socket.data.name = auth.name.trim().slice(0, 30); // name lock
   next();
 });
-io.on("connection", (socket) => {
+
+io.on("connection", async (socket) => {
   console.log("User connected");
+
+  // Last 24 hours messages ah database la irundhu anuppu
+  if (dbReady) {
+    try {
+      const cutoff = new Date(Date.now() - ONE_DAY_SEC * 1000);
+      const history = await Message.find({ createdAt: { $gte: cutoff } })
+        .sort({ createdAt: 1 })
+        .limit(200)
+        .lean();
+      socket.emit(
+        "chat_history",
+        history.map((m) => ({
+          name: m.name,
+          msg: m.msg,
+          t: new Date(m.createdAt).getTime(),
+        }))
+      );
+    } catch (err) {
+      console.error("History fetch error:", err.message);
+    }
+  }
+
   let times = [];
   socket.on("send_message", (data) => {
     const now = Date.now();
@@ -92,13 +148,25 @@ io.on("connection", (socket) => {
       return;
     }
     times.push(now);
+
     if (!data || typeof data.msg !== "string") return;
     const msg = data.msg.trim().slice(0, 500);
     if (!msg) return;
+
+    if (dbReady) {
+      Message.create({
+        name: socket.data.name,
+        msg,
+        createdAt: new Date(now),
+      }).catch((err) => console.error("Message save error:", err.message));
+    }
+
     // name server la irundhu thaan varum (client anuppura name ignore)
-    io.emit("receive_message", { name: socket.data.name, msg });
+    io.emit("receive_message", { name: socket.data.name, msg, t: now });
   });
+
   socket.on("disconnect", () => console.log("User disconnected"));
 });
+
 const PORT = process.env.PORT || 5000;
 server.listen(PORT, () => console.log("Server running on " + PORT));
