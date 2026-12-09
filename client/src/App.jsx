@@ -3,16 +3,7 @@ import { io } from "socket.io-client";
 
 const SERVER_URL = "https://chat-app-wvjx.onrender.com";
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
-
-const loadSavedChat = () => {
-  try {
-    const raw = JSON.parse(localStorage.getItem("chat_history") || "[]");
-    const cutoff = Date.now() - ONE_DAY_MS;
-    return Array.isArray(raw) ? raw.filter((c) => c && c.t && c.t > cutoff) : [];
-  } catch {
-    return [];
-  }
-};
+const MAX_FILE_BYTES = 8 * 1024 * 1024; // 8 MB max per audio/video
 
 const ERRORS = {
   unauthorized: "Thappu key. Thirumba check pannu.",
@@ -28,6 +19,8 @@ const EMOJIS = ["\u2764\uFE0F", "\uD83D\uDE02", "\uD83D\uDE18", "\uD83E\uDD7A", 
 
 const fmt = (t) =>
   new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+
+const fmtSec = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 
 const dayLabel = (t) => {
   const d = new Date(t);
@@ -52,32 +45,30 @@ export default function App() {
   const [status, setStatus] = useState(null);
   const [toast, setToast] = useState("");
   const [msg, setMsg] = useState("");
-  const [chat, setChat] = useState(loadSavedChat);
+  const [chat, setChat] = useState([]);
   const [showEmoji, setShowEmoji] = useState(false);
   const [showDown, setShowDown] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [recSec, setRecSec] = useState(0);
+  const [sendingMedia, setSendingMedia] = useState(false);
+
   const socketRef = useRef(null);
   const listRef = useRef(null);
   const endRef = useRef(null);
   const inputRef = useRef(null);
+  const fileRef = useRef(null);
   const toastTimer = useRef(null);
   const meRef = useRef("");
   const nearBottom = useRef(true);
+  const mediaRecRef = useRef(null);
+  const recChunksRef = useRef([]);
+  const recSendRef = useRef(false);
+  const recTimerRef = useRef(null);
 
   const me = name.trim().slice(0, 30);
   const partner = [...chat].reverse().find((c) => c.name !== me)?.name;
 
-  // 24 hours kulla irukkura messages mattum phone la save pannum
-  useEffect(() => {
-    const cutoff = Date.now() - ONE_DAY_MS;
-    const valid = chat.filter((c) => c.t > cutoff);
-    if (valid.length !== chat.length) {
-      setChat(valid);
-      return;
-    }
-    localStorage.setItem("chat_history", JSON.stringify(valid));
-  }, [chat]);
-
-  // App open la irukkumbodhum 24 hours mudinja messages automatic ah delete aagum
+  // App open la irukkumbodhum 24 hours mudinja messages screen la irundhu delete aagum
   useEffect(() => {
     if (chat.length === 0) return;
     const timer = setInterval(() => {
@@ -103,13 +94,16 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    return () => socketRef.current?.disconnect();
+    return () => {
+      clearInterval(recTimerRef.current);
+      socketRef.current?.disconnect();
+    };
   }, []);
 
   const flash = (text) => {
     setToast(text);
     clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(""), 2500);
+    toastTimer.current = setTimeout(() => setToast(""), 2800);
   };
 
   const onScroll = () => {
@@ -167,9 +161,25 @@ export default function App() {
 
     s.on("disconnect", () => setOnline(false));
 
+    s.on("chat_history", (history) => {
+      if (Array.isArray(history)) {
+        const cutoff = Date.now() - ONE_DAY_MS;
+        setChat(history.filter((c) => c && c.t > cutoff));
+      }
+    });
+
     s.on("receive_message", (d) => {
       if (d.name !== meRef.current) navigator.vibrate?.(30);
-      setChat((c) => [...c, { name: d.name, msg: d.msg, t: Date.now() }]);
+      setChat((c) => [
+        ...c,
+        {
+          name: d.name,
+          type: d.type || "text",
+          msg: d.msg || "",
+          media: d.media || "",
+          t: d.t || Date.now(),
+        },
+      ]);
     });
 
     s.on("rate_limited", () => flash("Konjam slow ah anuppu"));
@@ -178,10 +188,120 @@ export default function App() {
   const send = () => {
     const m = msg.trim();
     if (!m || !socketRef.current?.connected) return;
-    socketRef.current.emit("send_message", { msg: m });
+    socketRef.current.emit("send_message", { type: "text", msg: m });
     setMsg("");
     setShowEmoji(false);
     inputRef.current?.focus();
+  };
+
+  // Gallery / file la irundhu Video or Audio select panni anuppu
+  const onPickFile = (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !socketRef.current?.connected) return;
+
+    if (file.size > MAX_FILE_BYTES) {
+      flash("Max 8 MB video/audio mattum anuppa mudiyum");
+      return;
+    }
+
+    const type = file.type.startsWith("video/")
+      ? "video"
+      : file.type.startsWith("audio/")
+      ? "audio"
+      : null;
+
+    if (!type) {
+      flash("Audio or Video file mattum select pannu");
+      return;
+    }
+
+    setSendingMedia(true);
+    setShowEmoji(false);
+    const reader = new FileReader();
+    reader.onload = () => {
+      socketRef.current?.emit("send_message", {
+        type,
+        media: reader.result,
+        msg: "",
+      });
+      setSendingMedia(false);
+    };
+    reader.onerror = () => {
+      setSendingMedia(false);
+      flash("File read panna mudiyala");
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // Direct Voice Note Record pannu
+  const startRec = async () => {
+    if (!online || recording) return;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mime = MediaRecorder.isTypeSupported("audio/webm")
+        ? "audio/webm"
+        : MediaRecorder.isTypeSupported("audio/mp4")
+        ? "audio/mp4"
+        : "";
+      const mr = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+      recChunksRef.current = [];
+      recSendRef.current = false;
+
+      mr.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) recChunksRef.current.push(ev.data);
+      };
+
+      mr.onstop = () => {
+        stream.getTracks().forEach((tr) => tr.stop());
+        clearInterval(recTimerRef.current);
+        setRecording(false);
+        setRecSec(0);
+
+        if (!recSendRef.current || recChunksRef.current.length === 0) return;
+        const blob = new Blob(recChunksRef.current, { type: mr.mimeType || "audio/webm" });
+        if (blob.size > MAX_FILE_BYTES) {
+          flash("Voice note romba perusu (max 8 MB)");
+          return;
+        }
+        setSendingMedia(true);
+        const reader = new FileReader();
+        reader.onload = () => {
+          socketRef.current?.emit("send_message", {
+            type: "audio",
+            media: reader.result,
+            msg: "",
+          });
+          setSendingMedia(false);
+        };
+        reader.onerror = () => setSendingMedia(false);
+        reader.readAsDataURL(blob);
+      };
+
+      mediaRecRef.current = mr;
+      mr.start();
+      setRecording(true);
+      setRecSec(0);
+      setShowEmoji(false);
+      recTimerRef.current = setInterval(() => {
+        setRecSec((s) => {
+          if (s >= 119) {
+            stopRec(true);
+            return 120;
+          }
+          return s + 1;
+        });
+      }, 1000);
+    } catch {
+      flash("Mic permission allow pannu");
+    }
+  };
+
+  const stopRec = (sendIt) => {
+    recSendRef.current = sendIt;
+    if (mediaRecRef.current && mediaRecRef.current.state !== "inactive") {
+      mediaRecRef.current.stop();
+    }
   };
 
   const addEmoji = (e) => {
@@ -190,9 +310,11 @@ export default function App() {
   };
 
   const leave = () => {
+    stopRec(false);
     socketRef.current?.disconnect();
     setJoined(false);
     setOnline(false);
+    setChat([]);
     setStatus(null);
     setShowEmoji(false);
   };
@@ -265,14 +387,21 @@ export default function App() {
               const mine = c.name === me;
               const newDay = !prev || dayLabel(prev.t) !== dayLabel(c.t);
               const first = !prev || prev.name !== c.name || c.t - prev.t > 5 * 60 * 1000;
-              const jumbo = isJumbo(c.msg);
+              const type = c.type || "text";
+              const jumbo = type === "text" && isJumbo(c.msg);
               return (
                 <div key={i}>
                   {newDay && <div className="day"><span>{dayLabel(c.t)}</span></div>}
                   <div className={"row " + (mine ? "mine" : "theirs") + (first ? " first" : "")}>
-                    <div className={"bubble" + (jumbo ? " jumbo" : "")}>
+                    <div className={"bubble" + (jumbo ? " jumbo" : "") + (type !== "text" ? " mediaBubble" : "")}>
                       {!mine && first && <b className="nm">{c.name}</b>}
-                      <span className="txt">{c.msg}</span>
+                      {type === "audio" && c.media && (
+                        <audio controls preload="metadata" src={c.media} className="aud" />
+                      )}
+                      {type === "video" && c.media && (
+                        <video controls playsInline preload="metadata" src={c.media} className="vid" />
+                      )}
+                      {c.msg && <span className="txt">{c.msg}</span>}
                       <time>{fmt(c.t)}</time>
                     </div>
                   </div>
@@ -300,29 +429,75 @@ export default function App() {
             </div>
           )}
 
-          <footer>
-            <button className="emo" onClick={() => setShowEmoji((v) => !v)} aria-label="Emoji">
-              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                <circle cx="12" cy="12" r="9" />
-                <path d="M8.5 14c.9 1.3 2 2 3.5 2s2.6-.7 3.5-2" />
-                <path d="M9 9.5h.01M15 9.5h.01" strokeWidth="2.6" />
-              </svg>
-            </button>
-            <input
-              ref={inputRef}
-              value={msg}
-              maxLength={500}
-              placeholder="Message..."
-              autoComplete="off"
-              onChange={(e) => setMsg(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && send()}
-            />
-            <button className="send" onClick={send} disabled={!msg.trim() || !online} aria-label="Send">
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
-                <path d="M3.4 20.4 21 12 3.4 3.6l-.1 6.5 12.6 1.9-12.6 1.9z" />
-              </svg>
-            </button>
-          </footer>
+          <input
+            ref={fileRef}
+            type="file"
+            accept="video/*,audio/*"
+            hidden
+            onChange={onPickFile}
+          />
+
+          {recording ? (
+            <footer className="recBar">
+              <button className="emo" onClick={() => stopRec(false)} aria-label="Cancel">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+                  <path d="M18 6 6 18M6 6l12 12" />
+                </svg>
+              </button>
+              <div className="recInfo">
+                <i className="recDot" /> Recording {fmtSec(recSec)}
+              </div>
+              <button className="send" onClick={() => stopRec(true)} aria-label="Send voice">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                  <path d="M3.4 20.4 21 12 3.4 3.6l-.1 6.5 12.6 1.9-12.6 1.9z" />
+                </svg>
+              </button>
+            </footer>
+          ) : (
+            <footer>
+              <button className="emo" onClick={() => setShowEmoji((v) => !v)} aria-label="Emoji">
+                <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M8.5 14c.9 1.3 2 2 3.5 2s2.6-.7 3.5-2" />
+                  <path d="M9 9.5h.01M15 9.5h.01" strokeWidth="2.6" />
+                </svg>
+              </button>
+              <button
+                className="emo"
+                onClick={() => fileRef.current?.click()}
+                disabled={!online || sendingMedia}
+                aria-label="Audio or Video"
+              >
+                <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
+              </button>
+              <input
+                ref={inputRef}
+                value={msg}
+                maxLength={500}
+                placeholder={sendingMedia ? "Sending..." : "Message..."}
+                disabled={sendingMedia}
+                autoComplete="off"
+                onChange={(e) => setMsg(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && send()}
+              />
+              {msg.trim() ? (
+                <button className="send" onClick={send} disabled={!online || sendingMedia} aria-label="Send">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                    <path d="M3.4 20.4 21 12 3.4 3.6l-.1 6.5 12.6 1.9-12.6 1.9z" />
+                  </svg>
+                </button>
+              ) : (
+                <button className="send" onClick={startRec} disabled={!online || sendingMedia} aria-label="Record voice">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <rect x="9" y="3" width="6" height="11" rx="3" />
+                    <path d="M5 11a7 7 0 0 0 14 0M12 18v3" />
+                  </svg>
+                </button>
+              )}
+            </footer>
+          )}
         </main>
       )}
     </div>
@@ -427,14 +602,13 @@ header{
     radial-gradient(rgba(255,255,255,.07) 1px,transparent 1.5px);
   background-size:auto,auto,22px 22px;
 }
-.empty{margin:auto;text-align:center;color:var(--muted);font-size:14px;max-width:240px;line-height:1.6}
 .day{display:flex;justify-content:center;margin:12px 0 8px}
 .day span{padding:4px 12px;border-radius:999px;font-size:11.5px;color:var(--muted);background:rgba(10,8,24,.55);border:1px solid var(--line)}
 .row{display:flex;margin-top:3px}
 .row.first{margin-top:10px}
 .row.mine{justify-content:flex-end}
 .bubble{
-  position:relative;max-width:80%;padding:9px 13px 6px;display:flex;flex-direction:column;gap:2px;
+  position:relative;max-width:80%;padding:9px 13px 6px;display:flex;flex-direction:column;gap:4px;
   animation:pop .18s ease-out;word-break:break-word;
 }
 @keyframes pop{from{transform:scale(.94);opacity:0}to{transform:none;opacity:1}}
@@ -447,6 +621,9 @@ header{
 time{align-self:flex-end;font-size:10.5px;opacity:.65}
 .bubble.jumbo{background:none!important;border:0!important;box-shadow:none!important;backdrop-filter:none;padding:2px 4px}
 .bubble.jumbo .txt{font-size:44px;line-height:1.15}
+.bubble.mediaBubble{padding:7px 8px 6px}
+.vid{width:230px;max-width:100%;max-height:290px;border-radius:14px;background:#000;display:block}
+.aud{width:225px;max-width:100%;height:38px;display:block}
 
 .down{
   position:absolute;right:16px;bottom:140px;width:40px;height:40px;border-radius:50%;display:grid;place-items:center;
@@ -454,25 +631,29 @@ time{align-self:flex-end;font-size:10.5px;opacity:.65}
 }
 .toast{
   position:absolute;left:50%;bottom:150px;transform:translateX(-50%);padding:8px 14px;border-radius:999px;font-size:13px;
-  background:rgba(10,8,24,.92);border:1px solid var(--line);
+  background:rgba(10,8,24,.92);border:1px solid var(--line);white-space:nowrap;
 }
 .emojis{display:flex;justify-content:space-around;padding:8px 10px;background:rgba(10,8,24,.7);border-top:1px solid var(--line)}
 .emojis button{font-size:26px;padding:4px 6px;border-radius:12px;transition:transform .1s}
 .emojis button:active{transform:scale(1.25)}
 
-footer{display:flex;align-items:center;gap:8px;padding:10px 12px 12px;background:rgba(10,8,24,.62);border-top:1px solid var(--line)}
+footer{display:flex;align-items:center;gap:6px;padding:10px 10px 12px;background:rgba(10,8,24,.62);border-top:1px solid var(--line)}
 footer input{
-  flex:1;min-width:0;padding:13px 18px;border-radius:999px;background:rgba(8,5,20,.6);border:1px solid var(--line);
+  flex:1;min-width:0;padding:13px 16px;border-radius:999px;background:rgba(8,5,20,.6);border:1px solid var(--line);
 }
 footer input::placeholder{color:var(--muted);opacity:.6}
 footer input:focus{outline:none;border-color:var(--b)}
-.emo{width:42px;height:42px;flex:none;display:grid;place-items:center;border-radius:50%;color:var(--muted)}
+.emo{width:38px;height:38px;flex:none;display:grid;place-items:center;border-radius:50%;color:var(--muted)}
+.emo:disabled{opacity:.35}
 .send{
-  width:48px;height:48px;border-radius:50%;display:grid;place-items:center;color:#fff;flex:none;
+  width:46px;height:46px;border-radius:50%;display:grid;place-items:center;color:#fff;flex:none;
   background:linear-gradient(135deg,var(--a),var(--b));transition:transform .12s,opacity .15s;
 }
 .send:active{transform:scale(.92)}
 .send:disabled{opacity:.35}
+.recInfo{flex:1;display:flex;align-items:center;gap:8px;padding:0 12px;font-size:14px;font-weight:500}
+.recDot{width:10px;height:10px;border-radius:50%;background:var(--err);animation:blink 1s infinite}
+@keyframes blink{50%{opacity:.25}}
 
-@media (prefers-reduced-motion:reduce){.glow,.bubble{animation:none}}
+@media (prefers-reduced-motion:reduce){.glow,.bubble,.recDot{animation:none}}
 `;

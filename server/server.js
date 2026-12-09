@@ -18,6 +18,7 @@ const RATE_LIMIT_WINDOW = 5000;      // 5 seconds (ms)
 const MAX_FAILS = 5;                 // thappu key attempts
 const BLOCK_TIME = 15 * 60 * 1000;   // 15 minutes block
 const ONE_DAY_SEC = 24 * 60 * 60;    // 24 hours auto-delete
+const MAX_MEDIA_LEN = 11_500_000;    // ~8 MB binary file limit
 const ALLOWED_ORIGINS = [
   "https://localhost",               // Android app (Capacitor)
   "capacitor://localhost",
@@ -27,7 +28,9 @@ const ALLOWED_ORIGINS = [
 // ---------- MONGODB (24 HOURS AUTO-DELETE) ---------
 const msgSchema = new mongoose.Schema({
   name: { type: String, required: true, maxlength: 30 },
-  msg: { type: String, required: true, maxlength: 500 },
+  type: { type: String, enum: ["text", "audio", "video"], default: "text" },
+  msg: { type: String, default: "", maxlength: 500 },
+  media: { type: String, default: "" },
   createdAt: { type: Date, default: Date.now, expires: ONE_DAY_SEC },
 });
 const Message = mongoose.model("Message", msgSchema);
@@ -61,7 +64,7 @@ app.get("/", (req, res) => res.send("Chat server is running"));
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: { origin: ALLOWED_ORIGINS },
-  maxHttpBufferSize: 1e4,
+  maxHttpBufferSize: 12e6, // 12 MB audio/video allow panna
 });
 
 function safeEqual(a, b) {
@@ -118,19 +121,21 @@ io.use((socket, next) => {
 io.on("connection", async (socket) => {
   console.log("User connected");
 
-  // Last 24 hours messages ah database la irundhu anuppu
+  // Last 24 hours messages + audio/video database la irundhu anuppu
   if (dbReady) {
     try {
       const cutoff = new Date(Date.now() - ONE_DAY_SEC * 1000);
       const history = await Message.find({ createdAt: { $gte: cutoff } })
         .sort({ createdAt: 1 })
-        .limit(200)
+        .limit(50)
         .lean();
       socket.emit(
         "chat_history",
         history.map((m) => ({
           name: m.name,
-          msg: m.msg,
+          type: m.type || "text",
+          msg: m.msg || "",
+          media: m.media || "",
           t: new Date(m.createdAt).getTime(),
         }))
       );
@@ -149,20 +154,32 @@ io.on("connection", async (socket) => {
     }
     times.push(now);
 
-    if (!data || typeof data.msg !== "string") return;
-    const msg = data.msg.trim().slice(0, 500);
-    if (!msg) return;
+    if (!data || typeof data !== "object") return;
+    const type = data.type === "audio" || data.type === "video" ? data.type : "text";
+    const msg = typeof data.msg === "string" ? data.msg.trim().slice(0, 500) : "";
+    const media = typeof data.media === "string" ? data.media : "";
+
+    if (type === "text" && !msg) return;
+    if (type === "audio" && (!media.startsWith("data:audio/") || media.length > MAX_MEDIA_LEN)) return;
+    if (type === "video" && (!media.startsWith("data:video/") || media.length > MAX_MEDIA_LEN)) return;
 
     if (dbReady) {
       Message.create({
         name: socket.data.name,
+        type,
         msg,
+        media: type === "text" ? "" : media,
         createdAt: new Date(now),
       }).catch((err) => console.error("Message save error:", err.message));
     }
 
-    // name server la irundhu thaan varum (client anuppura name ignore)
-    io.emit("receive_message", { name: socket.data.name, msg, t: now });
+    io.emit("receive_message", {
+      name: socket.data.name,
+      type,
+      msg,
+      media: type === "text" ? "" : media,
+      t: now,
+    });
   });
 
   socket.on("disconnect", () => console.log("User disconnected"));
