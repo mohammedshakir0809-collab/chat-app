@@ -1,5 +1,12 @@
 {
   "appId": "com.shakir.chatapp",
   "appName": "Chat App",
-  "webDir": "dist"
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": false
+  },
+  "android": {
+    "allowMixedContent": false
+  }
 }
